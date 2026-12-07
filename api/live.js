@@ -116,12 +116,14 @@ function parseBaseScanCounts(content) {
     }
 
     if (transfers === null) {
+      // Only accept a token-transfer total explicitly labeled by an explorer.
+      // A broader "TRANSFERS ... [number]" match previously picked up Base
+      // chain ID 8453 from the footer when the count was not present.
       const patterns = [
-        /\bTRANSFERS\b[\s\S]{0,300}?\b(\d{1,3}(?:,\d{3})+)\b/i,
-        /A total of\s*([0-9][0-9,]*)\s*(?:transactions|transfers)\s*found/i,
-        /"transfers[_A-Za-z]*"\s*:\s*"?([0-9][0-9,]*)"?/i,
-        /\bTRANSFERS\b[\s\S]{0,800}?\bTOTAL\b[\s\S]{0,250}?([0-9][0-9,]*)(?!\s*H\b)/i,
-        /\bTRANSFERS\b[\s\S]{0,400}?([0-9][0-9,]*)(?!\s*H\b)/i
+        /\bA total of\s+([0-9][0-9,]*)\s+(?:transactions|transfers)\s+found\b/i,
+        /\bTRANSFERS\b\s*[:\-]?\s*\bTOTAL\b\s*(?:24H\s*)?([0-9][0-9,]*)\b/i,
+        /(?:^|\n)\s*####\s*Transfers\s*\n\s*([0-9][0-9,]*)\b/i,
+        /"transfers_count"\s*:\s*"?([0-9][0-9,]*)"?/i
       ];
       for (const pattern of patterns) {
         const match = source.match(pattern);
@@ -365,6 +367,32 @@ async function fetchBaseBlockscoutV2(timeoutMs = TIMEOUT_FAST_MS) {
   }));
 }
 
+async function fetchBaseBlockscoutMirrorV2(timeoutMs = TIMEOUT_SLOW_MS) {
+  // This endpoint mirrors structured Blockscout JSON, not unverified HTML rows.
+  // Validate the token contract on each record before it reaches the UI.
+  const url = `https://r.jina.ai/https://base.blockscout.com/api/v2/tokens/${BASE_TOKEN}/transfers`;
+  const text = await fetchText(url, timeoutMs);
+  const marker = 'Markdown Content:';
+  const markerAt = text.indexOf(marker);
+  const jsonText = (markerAt >= 0 ? text.slice(markerAt + marker.length) : text).trim();
+  if (!jsonText.startsWith('{')) throw new Error('Indexed Base feed did not return JSON');
+  const data = JSON.parse(jsonText);
+  const items = Array.isArray(data.items) ? data.items : [];
+  return items.filter(item =>
+    String(item.token?.address_hash || '').toLowerCase() === BASE_TOKEN.toLowerCase()
+  ).map(item => ({
+    hash: item.transaction_hash,
+    from: item.from?.hash,
+    to: item.to?.hash,
+    value: item.total?.value,
+    tokenDecimal: item.total?.decimals,
+    timeStamp: item.timestamp ? Math.floor(new Date(item.timestamp).getTime() / 1000) : null,
+    blockNumber: item.block_number,
+    contractAddress: item.token.address_hash,
+    logIndex: item.log_index
+  }));
+}
+
 async function fetchBaseLatestTransfers() {
   const chain = {
     key: 'base', label: 'Base', token: BASE_TOKEN,
@@ -374,6 +402,7 @@ async function fetchBaseLatestTransfers() {
   // Only use real ERC-20 Transfer logs or trusted indexed events.
   // Parsing explorer HTML produced incorrect "CHI" amounts and unrelated hashes.
   const attempts = [
+    { source: 'Base Blockscout indexed CHI transfers (verified JSON mirror)', run: () => fetchBaseBlockscoutMirrorV2(TIMEOUT_SLOW_MS) },
     { source: 'Base RPC verified CHI Transfer logs', run: fetchVerifiedBaseTransferRows },
     { source: 'Base Blockscout indexed CHI transfers', run: () => fetchBaseBlockscoutV2(TIMEOUT_FAST_MS) },
     { source: 'Etherscan V2 indexed Base CHI transfers', run: () => etherscanV2({ chainid: '8453', module: 'account', action: 'tokentx', contractaddress: BASE_TOKEN, page: 1, offset: 100, sort: 'desc' }, TIMEOUT_FAST_MS) }
@@ -484,8 +513,10 @@ export async function buildLivePayload() {
   const baseTransferCount = base?.transferCount ?? null;
   const ethTransferCountTotal = Number.isFinite(ethTransferCountInfo?.count) ? ethTransferCountInfo.count : null;
   const ethTransferCount = Number.isFinite(ethTransferCountTotal) ? ethTransferCountTotal : (ethTransfers.length || null); // Falls back to latest loaded ETH rows only when the real total is unavailable.
-  const baseCountForTotal = Number.isFinite(baseTransferCount) ? baseTransferCount : (baseTransfers.length || null);
-  const allChainTransactions = Number.isFinite(baseCountForTotal) && Number.isFinite(ethTransferCount) ? baseCountForTotal + ethTransferCount : (baseCountForTotal ?? ethTransferCount ?? null);
+  const baseCountForTotal = Number.isFinite(baseTransferCount) ? baseTransferCount : null;
+  // Loaded recent rows are not the historical token-transfer total.
+  const allChainTransactions = Number.isFinite(baseCountForTotal) && Number.isFinite(ethTransferCountTotal)
+    ? baseCountForTotal + ethTransferCountTotal : null;
   const allRows = dedupeTransfers([...baseTransfers, ...ethTransfers]).sort(sortTransfers).slice(0, TABLE_LIMIT);
 
   let payload = {
@@ -527,7 +558,7 @@ export async function buildLivePayload() {
     totals: {
       chainHolderTotal: chainTotal,
       allChainTransactions,
-      allChainTransactionsSource: Number.isFinite(baseTransferCount) ? 'BaseScan visible transfer count + loaded Ethereum transfer rows' : (Number.isFinite(baseCountForTotal) ? 'Loaded Base + Ethereum transfer rows' : 'Loaded transfer rows only'),
+      allChainTransactionsSource: Number.isFinite(baseCountForTotal) && Number.isFinite(ethTransferCountTotal) ? 'Verified BaseScan and Ethereum transfer totals' : 'Full transfer count unavailable; latest loaded rows are not total history',
       baseContributedToTxn: Number.isFinite(baseCountForTotal)
     },
     transactions: {
