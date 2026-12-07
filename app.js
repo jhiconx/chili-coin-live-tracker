@@ -4,7 +4,7 @@ const API_URL = '/api/live';
 const BASE_API_URL = '/api/base';
 const REFRESH_MS = 20_000;
 // New cache key excludes rows inferred by the earlier unreliable HTML scraper.
-const LAST_GOOD_KEY = 'chiliTrackerVerifiedV24';
+const LAST_GOOD_KEY = 'chiliTrackerVerifiedV25BaseFeed';
 
 const state = {
   data: null,
@@ -44,6 +44,10 @@ const elements = {
   transactionPageStatus: $('#transactionPageStatus')
 };
 
+function isValidCount(value) {
+  return value !== null && value !== undefined && value !== '' && Number.isFinite(Number(value)) && Number(value) >= 0;
+}
+
 function loadLastGood() {
   try {
     const raw = localStorage.getItem(LAST_GOOD_KEY);
@@ -53,7 +57,7 @@ function loadLastGood() {
 
 function saveLastGood(data) {
   try {
-    const hasBase = Number.isFinite(Number(data?.base?.holders)) || Number.isFinite(Number(data?.base?.transferCount)) || data?.base?.transfers?.length;
+    const hasBase = isValidCount(data?.base?.holders) || isValidCount(data?.base?.transferCount) || data?.base?.transfers?.length;
     if (hasBase) {
       localStorage.setItem(LAST_GOOD_KEY, JSON.stringify(data));
       state.lastGood = data;
@@ -124,12 +128,12 @@ function mergeGoodData(incoming) {
   const prior = state.lastGood;
   if (!prior) return incoming;
   const merged = structuredCloneSafe(incoming);
-  if (!Number.isFinite(Number(merged?.base?.holders)) && Number.isFinite(Number(prior?.base?.holders))) {
+  if (!isValidCount(merged?.base?.holders) && isValidCount(prior?.base?.holders)) {
     merged.base = merged.base || {};
     merged.base.holders = prior.base.holders;
     merged.base.holderSource = `${prior.base.holderSource || 'last good Base holders'} (last good)`;
   }
-  if (!Number.isFinite(Number(merged?.base?.transferCount)) && Number.isFinite(Number(prior?.base?.transferCount))) {
+  if (!isValidCount(merged?.base?.transferCount) && isValidCount(prior?.base?.transferCount)) {
     merged.base = merged.base || {};
     merged.base.transferCount = prior.base.transferCount;
     merged.base.transferCountSource = `${prior.base.transferCountSource || 'last good Base TXN'} (last good)`;
@@ -141,7 +145,7 @@ function mergeGoodData(incoming) {
   }
   const baseCount = Number(merged?.base?.transferCount);
   const ethRows = Number(merged?.ethereum?.transfers?.length || 0);
-  if (Number.isFinite(baseCount)) {
+  if (isValidCount(merged?.base?.transferCount)) {
     merged.totals = merged.totals || {};
     merged.totals.allChainTransactions = baseCount + ethRows;
     merged.transactions = merged.transactions || {};
@@ -178,13 +182,13 @@ async function refresh(force = false) {
     // didn't already return usable Base data. Always double-fetching was pushing
     // the shared API key over its per-second rate limit and causing failures on
     // both chains, not just Base.
-    const hasGoodBase = Number.isFinite(Number(data.base?.holders)) && (data.base?.transfers?.length > 0);
+    const hasGoodBase = isValidCount(data.base?.holders) && (data.base?.transfers?.length > 0);
     if (!hasGoodBase) {
       try {
         const base = await fetchBase(force);
         if (base?.base) {
           data.base = { ...(data.base || {}), ...base.base };
-          if (Number.isFinite(Number(base.base.transferCount))) {
+          if (isValidCount(base.base.transferCount)) {
             const ethRows = Number(data.ethereum?.transfers?.length || 0);
             data.totals = data.totals || {};
             data.transactions = data.transactions || {};
